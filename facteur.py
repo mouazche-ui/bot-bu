@@ -57,9 +57,9 @@ def preparer_eml_pour_gmail(raw_bytes):
 
 
 def compte_facteur():
-    if os.environ.get("FACTEUR_UGA_USER") or "," not in UGA_USER:
-        return UGA_USER, UGA_PASS
     choix = os.environ.get("FACTEUR_COMPTE", "").strip()
+    if os.environ.get("FACTEUR_UGA_USER") or (not choix and "," not in UGA_USER):
+        return UGA_USER, UGA_PASS
     if not choix:
         raise RuntimeError("Plusieurs comptes UGA : indiquer le login de la boîte à transférer dans la variable FACTEUR_COMPTE.")
     if os.environ.get("ACCOUNTS_JSON"):
@@ -144,8 +144,11 @@ async def soap(boite, operation, arguments):
 
 
 async def executer():
-    if not all((UGA_USER, UGA_PASS, GMAIL_ADDRESS, GMAIL_APP_PASSWORD)):
-        raise RuntimeError("Un des quatre secrets du workflow est vide")
+    login, mot_de_passe = compte_facteur()
+    if not login or not mot_de_passe:
+        raise RuntimeError("Identifiants UGA du facteur incomplets")
+    if not GMAIL_ADDRESS or not GMAIL_APP_PASSWORD:
+        raise RuntimeError("Secrets Gmail du facteur incomplets")
     async with async_playwright() as pw:
         browser = await pw.chromium.launch()
         try:
@@ -167,12 +170,17 @@ async def executer():
                     raise RuntimeError("Pagination Zimbra bloquée")
                 offset += len(lot)
             log(f"Accès Zimbra confirmé, {len(messages)} non lu(s) recensé(s).")
-            if diagnostic or not messages:
-                return
             acceptes = ignores = differes = erreurs = 0
             with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=30,
                                   context=ssl.create_default_context()) as smtp:
                 smtp.login(GMAIL_ADDRESS, GMAIL_APP_PASSWORD)
+                log("Authentification SMTP Gmail confirmée.")
+                if diagnostic:
+                    log("Diagnostic terminé sans transfert ni marquage.")
+                    return
+                if not messages:
+                    log("Aucun message non lu à transférer.")
+                    return
                 for m in messages.values():
                     ident = str(m["id"])
                     sujet = m.get("su", "")
@@ -205,7 +213,14 @@ async def executer():
                         acceptes += 1
                     else:
                         ignores += 1
-                    await soap(boite, "MsgActionRequest", {"action": {"id": ident, "op": "read"}})
+                    for tentative in range(3):
+                        try:
+                            await soap(boite, "MsgActionRequest", {"action": {"id": ident, "op": "read"}})
+                            break
+                        except Exception:
+                            if tentative == 2:
+                                raise RuntimeError(f"Message {ident} traité, mais marquage Zimbra non confirmé") from None
+                            await asyncio.sleep(tentative + 1)
                 log(f"Gmail a accepté {acceptes} message(s). Alertes filtrées : {ignores}. "
                     f"Réservations différées : {differes}. Erreurs : {erreurs}.")
                 if erreurs:
