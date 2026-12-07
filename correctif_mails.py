@@ -210,7 +210,7 @@ def is_affluences_suspension(message, subject):
     )
 
 
-def suspension_targets_only_old_aliases(text, account):
+def suspension_targets_only_old_aliases(message, text, account):
     current = account.email.strip().lower()
     canonical = bot.base_email(current)
     if current != canonical:
@@ -221,14 +221,26 @@ def suspension_targets_only_old_aliases(text, account):
         address.rstrip(".")
         for address in re.findall(address_pattern, normalized)
     }
+    if current in addresses or re.search(
+        r"\bcompte\b[^.!?]{0,80}\bsuspendu\b|\bsuspension (?:de |du )(?:(?:votre|ce|le) )?compte\b",
+        normalized,
+    ):
+        return False
     targets = re.findall(
         r"\b(?:adresse(?:\s+(?:e-?mail|electronique))?|e-?mail|courriel)"
         r"\s*[:«<]?\s*(" + address_pattern + r")\s*[»>]?\s+"
         r"(?:a ete|est|reste)\s+suspendue?\b",
         normalized,
     )
-    return bool(targets) and current not in addresses and all(
-        bot.base_email(target) == canonical and target != current for target in targets
+    if not targets:
+        targets = [
+            address.get("a", "")
+            for address in message["e"]
+            if address.get("t") in {"t", "c"}
+        ]
+    return bool(targets) and all(
+        "@" in target and bot.base_email(target) == canonical and target != current
+        for target in targets
     )
 
 
@@ -279,7 +291,7 @@ async def full_messages(self):
 
                     text = " ".join(reader.parts)
                     if is_affluences_suspension(message, subject):
-                        if not suspension_targets_only_old_aliases(text, self.account):
+                        if not suspension_targets_only_old_aliases(message, text, self.account):
                             raise RuntimeError(
                                 f"Compte {self.number}: avis de suspension Affluences. "
                                 "Vérifier l’adresse visée et la fin de la suspension."
