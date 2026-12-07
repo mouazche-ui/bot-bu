@@ -202,6 +202,36 @@ def explain(message, account, number):
             bot.log("Extrait date: " + safe_text(excerpt))
 
 
+def is_affluences_suspension(message, subject):
+    return (
+        bot.norm(subject).strip() == "email suspendu pour bu joseph-fourier"
+        and any(address.get("t") == "f" and address.get("a") == "no-reply@affluences.com"
+                for address in message["e"])
+    )
+
+
+def suspension_targets_only_old_aliases(text, account):
+    current = account.email.strip().lower()
+    canonical = bot.base_email(current)
+    if current != canonical:
+        return False
+    address_pattern = r"[\w.+-]+@[\w.-]+"
+    normalized = bot.norm(text)
+    addresses = {
+        address.rstrip(".")
+        for address in re.findall(address_pattern, normalized)
+    }
+    targets = re.findall(
+        r"\b(?:adresse(?:\s+(?:e-?mail|electronique))?|e-?mail|courriel)"
+        r"\s*[:«<]?\s*(" + address_pattern + r")\s*[»>]?\s+"
+        r"(?:a ete|est|reste)\s+suspendue?\b",
+        normalized,
+    )
+    return bool(targets) and current not in addresses and all(
+        bot.base_email(target) == canonical and target != current for target in targets
+    )
+
+
 async def full_messages(self):
     parsed = []
     offset = 0
@@ -247,25 +277,22 @@ async def full_messages(self):
                         " ".join(bot.mime_contents(message))
                     )
 
-                    slot = expanded_slot(
-                        " ".join(reader.parts)
-                    )
-
-                    if (
-                        slot is None
-                        or slot[0] >= bot.now().date().isoformat()
-                    ):
-                        explain(
-                            message,
-                            self.account,
-                            self.number,
-                        )
-
-                        raise RuntimeError(
-                            f"Compte {self.number}: "
-                            "lecture du mail à corriger; "
-                            "voir Objet et Motif ci-dessus"
-                        )
+                    text = " ".join(reader.parts)
+                    if is_affluences_suspension(message, subject):
+                        if not suspension_targets_only_old_aliases(text, self.account):
+                            raise RuntimeError(
+                                f"Compte {self.number}: avis de suspension Affluences. "
+                                "Vérifier l’adresse visée et la fin de la suspension."
+                            )
+                        bot.log(f"Compte {self.number}: avis concernant uniquement un ancien alias.")
+                    else:
+                        slot = expanded_slot(text)
+                        if slot is None or slot[0] >= bot.now().date().isoformat():
+                            explain(message, self.account, self.number)
+                            raise RuntimeError(
+                                f"Compte {self.number}: "
+                                "lecture du mail à corriger; voir Objet et Motif ci-dessus"
+                            )
 
                 self.read_cache[identifier] = value
 
