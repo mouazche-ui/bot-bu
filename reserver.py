@@ -528,16 +528,41 @@ def date_selection(value, horizon, today=None):
     return [d.isoformat()] if d.weekday() < 5 else []
 
 
+# Calendrier officiel UGA, BU Joseph-Fourier, année 2026–2027.
+# https://bibliotheques.univ-grenoble-alpes.fr/bibliotheques/bu-joseph-fourier/
+def calendar_end(day, end):
+    if "2026-12-19" <= day <= "2027-01-03":
+        return None
+    if day == "2026-12-18":
+        return min(end, 19 * 60)
+    return end
+
+
+def write_report(text):
+    Path("rapport.txt").write_text(text, encoding="utf-8")
+    if os.getenv("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as report:
+            report.write(text + "\n")
+
+
 def summary(journal, days, start, end):
     lines, complete = [], True
     for day in days:
+        day_end = calendar_end(day, end)
+        if day_end is None or day_end <= start:
+            lines.append(f"{day}: BU fermée sur la plage demandée (calendrier UGA).")
+            continue
         confirmed, pending = set(), set()
         for b in journal.day_entries(day):
-            (confirmed if b.status == "confirmed" else pending).update(range(max(start, b.start), min(end, b.end)))
-        holes = set(range(start, end)) - confirmed
+            (confirmed if b.status == "confirmed" else pending).update(range(max(start, b.start), min(day_end, b.end)))
+        holes = set(range(start, day_end)) - confirmed
         complete &= not holes
         lines.append(f"{day}: {len(confirmed)//60}h{len(confirmed)%60:02d} confirmées; "
-                     f"{len(pending)} min à vérifier; {len(holes)} min non confirmées")
+                     f"{len(pending - confirmed)} min à vérifier; {len(holes)} min non confirmées, "
+                     f"sur {clock(start)}–{clock(day_end)}")
+        for b in sorted(journal.day_entries(day), key=lambda b: (b.start, b.end, b.room)):
+            if b.status == "confirmed" and b.start < day_end and b.end > start:
+                lines.append(f"  {clock(max(start, b.start))}–{clock(min(day_end, b.end))} {b.room}")
     return lines, complete
 
 
@@ -572,6 +597,14 @@ async def run(args):
     if not (1 <= horizon <= 15 and start < end and start % 30 == end % 30 == 0 and persons >= 2):
         raise ValueError("Configuration dates/heures/personnes invalide")
     journal = Journal(os.getenv("STATE_FILE", "state/journal.json"))
+    requested_days = date_selection(args.date, horizon, today=target.date() if target else now().date())
+    days = [d for d in requested_days if (calendar_end(d, end) or 0) > start]
+    if not days:
+        lines, _ = summary(journal, requested_days, start, end)
+        text = "\n".join(lines) or "Jour cible hors lundi–vendredi."
+        log(text)
+        write_report(text)
+        return 0
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=not args.headed)
         http = await p.request.new_context(extra_http_headers={
@@ -581,11 +614,6 @@ async def run(args):
             mailboxes = [Mailbox(a, i, browser) for i, a in enumerate(accounts, 1)]
             # Barrière: aucune réservation tant que TOUTES les boîtes ne sont pas lisibles.
             await asyncio.gather(*(m.login() for m in mailboxes))
-            days = date_selection(args.date, horizon,
-                                  today=target.date() if target else now().date())
-            if not days:
-                log("Jour cible hors lundi–vendredi")
-                return 0
             await reconcile(mailboxes, journal, days, browser, args.execute)
             if target and now() < target:
                 log(f"Historique chargé; attente de l'ouverture {target:%Y-%m-%d %H:%M:%S} Paris")
@@ -601,6 +629,11 @@ async def run(args):
             snapshots = dict(await asyncio.gather(*(fetch(d) for d in days)))
             for day in days:
                 resources = snapshots[day]
+                day_end = calendar_end(day, end)
+                if day_end < end:
+                    log(f"{day}: fermeture à {clock(day_end)} selon le calendrier UGA.")
+                if not any(available_minutes(resource) for resource in resources):
+                    log(f"{day}: Affluences ne propose aucun créneau libre.")
                 blocked, attempts = set(), 0
                 day_start = start
                 if day == now().date().isoformat():
@@ -608,7 +641,7 @@ async def run(args):
                 # Maximum borné: évite les boucles en cas de changements du service.
                 while attempts < 40:
                     candidate = plan_next(resources, accounts, journal.day_entries(day), day,
-                                          day_start, end, persons, blocked)
+                                          day_start, day_end, persons, blocked)
                     if candidate is None:
                         break
                     resource, account, begin, finish = candidate
@@ -639,14 +672,11 @@ async def run(args):
                     break
                 await asyncio.sleep(5)
                 await reconcile(mailboxes, journal, days, browser, True)
-            lines, complete = summary(journal, days, start, end)
+            lines, complete = summary(journal, requested_days, start, end)
             for line in lines:
                 log(line)
             text = "BU — " + ("couverture complète" if complete else "couverture incomplète") + "\n" + "\n".join(lines)
-            Path("rapport.txt").write_text(text, encoding="utf-8")
-            if os.getenv("GITHUB_STEP_SUMMARY"):
-                with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
-                    f.write(text + "\n")
+            write_report(text)
             await notify(http, text)
             return 0 if complete else 2
         except Exception:
