@@ -35,16 +35,7 @@ jobs:
     timeout-minutes: 35
 
     env:
-      ACCOUNTS_JSON: ${{ secrets.ACCOUNTS_JSON }}
-      AFF_EMAIL: ${{ secrets.AFF_EMAIL }}
-      UGA_USER: ${{ secrets.UGA_USER }}
-      UGA_PASS: ${{ secrets.UGA_PASS }}
-      TG_TOKEN: ${{ secrets.TG_TOKEN }}
-      TG_CHAT: ${{ secrets.TG_CHAT }}
       NB_PERSONNES: "3"
-      DAYS_AHEAD: "14"
-      START: "11:30"
-      END: "20:30"
       MAIL_WAIT_SECONDS: "120"
       STATE_FILE: state/journal.json
       INPUT_DATE: ${{ inputs.date }}
@@ -92,6 +83,15 @@ jobs:
 
       - name: Réserver ou diagnostiquer
         shell: bash
+        env:
+          ACCOUNTS_JSON: ${{ secrets.ACCOUNTS_JSON }}
+          AFF_EMAIL: ${{ secrets.AFF_EMAIL }}
+          UGA_USER: ${{ secrets.UGA_USER }}
+          UGA_PASS: ${{ secrets.UGA_PASS }}
+          BU_MOUAZ_USER: ${{ vars.BU_MOUAZ_USER || vars.FACTEUR_COMPTE }}
+          BU_ZYAD: ${{ secrets.BU_ZYAD }}
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          TG_CHAT: ${{ secrets.TG_CHAT }}
         run: |
           set -euo pipefail
           args=("$INPUT_DATE")
