@@ -85,6 +85,25 @@ def load_accounts(env=os.environ):
     return accounts
 
 
+def load_reservation_accounts(env=os.environ):
+    mouaz_user = env.get("BU_MOUAZ_USER", "").strip().casefold()
+    mouaz = [a for a in load_accounts(env) if a.username.casefold() == mouaz_user]
+    if len(mouaz) != 1:
+        raise ValueError("Compte de Mouaz introuvable. Vérifier BU_MOUAZ_USER et les comptes UGA existants.")
+    try:
+        data = json.loads(env.get("BU_ZYAD", ""))
+        zyad = Account(data["email"].strip().lower(), data["username"].strip(), data["password"])
+        if (not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", zyad.email)
+                or not zyad.username or not isinstance(zyad.password, str) or not zyad.password):
+            raise ValueError
+    except (AttributeError, KeyError, TypeError, ValueError):
+        raise ValueError("Configurer le secret BU_ZYAD avec email, username et password.") from None
+    if (base_email(zyad.email) == base_email(mouaz[0].email)
+            or zyad.username.casefold() == mouaz_user):
+        raise ValueError("Les créneaux de Mouaz et Zyad nécessitent deux comptes distincts.")
+    return mouaz[0], zyad
+
+
 @dataclass
 class Booking:
     account: str
@@ -389,6 +408,47 @@ def plan_next(resources, accounts, entries, day, start, end, persons, blocked=No
     return None
 
 
+@dataclass(frozen=True)
+class FixedSlot:
+    label: str
+    account: Account
+    start: int
+    end: int
+    sud4: bool
+
+    def accepts_room(self, room):
+        _, name = room_priority(room)
+        if self.sud4:
+            return name == "rdcsudn4"
+        return name != "rdcsudn4" and bool(re.fullmatch(r"(?:rdc|etage)?(?:sud|nord)n?\d+", name))
+
+    def matches(self, booking):
+        return (booking.account == base_email(self.account.email)
+                and (booking.start, booking.end) == (self.start, self.end)
+                and self.accepts_room(booking.room))
+
+    def description(self):
+        return f"{clock(self.start)}–{clock(self.end)} {self.label}"
+
+
+def plan_fixed_slot(slot, resources, entries, persons):
+    if any(b.start < slot.end and slot.start < b.end for b in entries):
+        return None, "réservation existante qui chevauche le créneau"
+    used = sum(b.end - b.start for b in entries if b.account == base_email(slot.account.email))
+    duration = slot.end - slot.start
+    if used + duration > QUOTA:
+        return None, "quota du compte insuffisant"
+    required = set(range(slot.start, slot.end))
+    for room in sorted(resources, key=lambda r: room_priority(r["resource_name"])):
+        if (slot.accepts_room(room["resource_name"])
+                and int(room.get("capacity", 0)) >= persons
+                and int(room.get("granularity", 0)) == 30
+                and int(room.get("time_slot_count", 6)) * 30 >= duration
+                and required <= available_minutes(room)):
+            return room, ""
+    return None, "aucune salle demandée libre pendant les trois heures"
+
+
 async def get_resources(http, day):
     for attempt in range(3):
         try:
@@ -440,7 +500,7 @@ async def confirm(browser, url):
         await context.close()
 
 
-async def reconcile(mailboxes, journal, days, browser, execute):
+async def reconcile(mailboxes, journal, days, browser, execute, fixed_slots=None):
     results = await asyncio.gather(*(m.messages() for m in mailboxes))
     links, seen = [], set()
     for mailbox, messages in zip(mailboxes, results):
@@ -459,8 +519,10 @@ async def reconcile(mailboxes, journal, days, browser, execute):
             journal.put(booking, persist=False)
             if booking.status == "pending" and url and execute:
                 # Ne valider que les demandes récentes dans la plage demandée.
-                if (time.time() - booking.updated < 7200 and
-                        minutes(os.getenv("START", "11:30")) <= booking.start < booking.end <= minutes(os.getenv("END", "21:00"))):
+                eligible = (any(slot.matches(booking) for slot in fixed_slots) if fixed_slots is not None
+                            else minutes(os.getenv("START", "11:30")) <= booking.start < booking.end
+                            <= minutes(os.getenv("END", "21:00")))
+                if time.time() - booking.updated < 7200 and eligible:
                     links.append((booking, url))
     # Au plus trois pages de confirmation en parallèle; résultat lié au bon créneau.
     limit = asyncio.Semaphore(3)
@@ -517,15 +579,15 @@ async def submit(http, journal, resource, account, day, start, end, persons):
     return booking, error
 
 
-def date_selection(value, horizon, today=None):
+def date_selection(value, horizon, today=None, include_weekends=False):
     today = today or now().date()
     if value == "rattrapage":
         return [(today + timedelta(days=i)).isoformat() for i in range(horizon + 1)
-                if (today + timedelta(days=i)).weekday() < 5]
+                if include_weekends or (today + timedelta(days=i)).weekday() < 5]
     d = date.fromisoformat(value) if value else today + timedelta(days=horizon)
     if not today <= d <= today + timedelta(days=15):
         raise ValueError("Date hors de la fenêtre J à J+15")
-    return [d.isoformat()] if d.weekday() < 5 else []
+    return [d.isoformat()] if include_weekends or d.weekday() < 5 else []
 
 
 # Calendrier officiel UGA, BU Joseph-Fourier, année 2026–2027.
@@ -581,7 +643,6 @@ async def notify(http, text):
 
 async def run(args):
     from playwright.async_api import async_playwright
-    accounts = load_accounts()
     if args.opening:
         target = now().replace(hour=int(args.opening[:2]), minute=int(args.opening[3:]), second=0, microsecond=0)
         if target < now() - timedelta(minutes=15):
@@ -591,90 +652,101 @@ async def run(args):
             return 0
     else:
         target = None
-    horizon = int(os.getenv("DAYS_AHEAD", "14"))
-    start, end = minutes(os.getenv("START", "11:30")), minutes(os.getenv("END", "21:00"))
+    start, midday, end = minutes("11:30"), minutes("14:30"), minutes("17:30")
     persons = int(os.getenv("NB_PERSONNES", "3"))
-    if not (1 <= horizon <= 15 and start < end and start % 30 == end % 30 == 0 and persons >= 2):
-        raise ValueError("Configuration dates/heures/personnes invalide")
+    if persons < 2:
+        raise ValueError("Nombre de personnes invalide")
     journal = Journal(os.getenv("STATE_FILE", "state/journal.json"))
-    requested_days = date_selection(args.date, horizon, today=target.date() if target else now().date())
+    requested_days = date_selection(args.date, 14, today=target.date() if target else now().date(),
+                                    include_weekends=True)
     days = [d for d in requested_days if (calendar_end(d, end) or 0) > start]
     if not days:
-        lines, _ = summary(journal, requested_days, start, end)
-        text = "\n".join(lines) or "Jour cible hors lundi–vendredi."
+        text = "\n".join(f"{day}: BU fermée (calendrier UGA)." for day in requested_days)
         log(text)
         write_report(text)
         return 0
+    try:
+        mouaz, zyad = load_reservation_accounts()
+    except ValueError as error:
+        write_report(str(error))
+        raise
+    slots = (FixedSlot("Mouaz", mouaz, start, midday, True),
+             FixedSlot("Zyad", zyad, midday, end, False))
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=not args.headed)
         http = await p.request.new_context(extra_http_headers={
             "Origin": "https://affluences.com", "Referer": "https://affluences.com/",
             "Accept": "application/json"})
         try:
-            mailboxes = [Mailbox(a, i, browser) for i, a in enumerate(accounts, 1)]
+            mailboxes = [Mailbox(slot.account, i, browser) for i, slot in enumerate(slots, 1)]
             # Barrière: aucune réservation tant que TOUTES les boîtes ne sont pas lisibles.
             await asyncio.gather(*(m.login() for m in mailboxes))
-            await reconcile(mailboxes, journal, days, browser, args.execute)
+            await reconcile(mailboxes, journal, days, browser, args.execute, slots)
             if target and now() < target:
                 log(f"Historique chargé; attente de l'ouverture {target:%Y-%m-%d %H:%M:%S} Paris")
             while target and now() < target:
                 await asyncio.sleep(min(20, max(0.01, (target - now()).total_seconds())))
-            if len(accounts) * QUOTA < end - start:
-                log(f"Capacité: {len(accounts)*QUOTA} min pour {end-start} min demandées. "
-                    "La couverture totale nécessite un compte participant supplémentaire ou un horaire plus court.")
             limiter = asyncio.Semaphore(3)
             async def fetch(day):
                 async with limiter:
                     return day, await get_resources(http, day)
             snapshots = dict(await asyncio.gather(*(fetch(d) for d in days)))
+            outcomes = {}
             for day in days:
                 resources = snapshots[day]
-                day_end = calendar_end(day, end)
-                if day_end < end:
-                    log(f"{day}: fermeture à {clock(day_end)} selon le calendrier UGA.")
-                if not any(available_minutes(resource) for resource in resources):
-                    log(f"{day}: Affluences ne propose aucun créneau libre.")
-                blocked, attempts = set(), 0
-                day_start = start
-                if day == now().date().isoformat():
-                    day_start = max(start, ((now().hour * 60 + now().minute) // 30 + 1) * 30)
-                # Maximum borné: évite les boucles en cas de changements du service.
-                while attempts < 40:
-                    candidate = plan_next(resources, accounts, journal.day_entries(day), day,
-                                          day_start, day_end, persons, blocked)
-                    if candidate is None:
-                        break
-                    resource, account, begin, finish = candidate
-                    if not args.execute:
-                        log(f"SIMULATION {day} {clock(begin)}–{clock(finish)} {resource['resource_name']}")
-                        journal.put(Booking(base_email(account.email), day, begin, finish,
-                                            resource["resource_name"], "pending", time.time()), persist=False)
+                for slot in slots:
+                    entries = journal.day_entries(day)
+                    if any(slot.matches(b) for b in entries):
                         continue
-                    attempts += 1
-                    booking, error = await submit(http, journal, resource, account, day, begin, finish, persons)
-                    if error == "quota_overpassed" or booking.status == "uncertain":
-                        blocked.add(base_email(account.email))
-                    elif booking.status == "rejected":
-                        if error == "invalid_timeslot":
-                            # API change/fermeture: pas d'essai aveugle sur vingt salles.
-                            break
-                        resources = await get_resources(http, day)
-                        blocked.add(base_email(account.email))
-                    # Les soumissions restent séquentielles pour préserver quotas et continuité.
-                if args.execute:
-                    await reconcile(mailboxes, journal, days, browser, True)
-            if not args.execute:
-                log("Diagnostic terminé: aucun POST de réservation, aucune confirmation, aucun état écrit.")
-                return 0
-            deadline = time.monotonic() + int(os.getenv("MAIL_WAIT_SECONDS", "120"))
-            while any(b.status == "pending" for b in journal.entries.values() if b.day in days):
-                if time.monotonic() >= deadline:
-                    break
-                await asyncio.sleep(5)
-                await reconcile(mailboxes, journal, days, browser, True)
-            lines, complete = summary(journal, requested_days, start, end)
+                    key = (day, slot.label)
+                    current = now()
+                    if day == current.date().isoformat() and slot.start <= current.hour * 60 + current.minute:
+                        outcomes[key] = "heure de début passée"
+                        continue
+                    if slot.end > calendar_end(day, end):
+                        outcomes[key] = "fermeture avant la fin du créneau"
+                        continue
+                    resource, reason = plan_fixed_slot(slot, resources, entries, persons)
+                    if resource is None:
+                        outcomes[key] = reason
+                        continue
+                    if not args.execute:
+                        outcomes[key] = f"simulation {resource['resource_name']}"
+                        continue
+                    booking, _ = await submit(http, journal, resource, slot.account, day,
+                                              slot.start, slot.end, persons)
+                    if booking.status == "rejected":
+                        outcomes[key] = f"refus Affluences pour {booking.room}"
+            if args.execute:
+                deadline = time.monotonic() + int(os.getenv("MAIL_WAIT_SECONDS", "120"))
+                while any(b.status == "pending" and any(slot.matches(b) for slot in slots)
+                          for b in journal.entries.values() if b.day in days):
+                    await reconcile(mailboxes, journal, days, browser, True, slots)
+                    if time.monotonic() >= deadline:
+                        break
+                    await asyncio.sleep(5)
+            lines, complete = [], True
+            for day in requested_days:
+                if day not in snapshots:
+                    lines.append(f"{day}: BU fermée (calendrier UGA).")
+                    continue
+                entries = journal.day_entries(day)
+                for slot in slots:
+                    matches = [b for b in entries if slot.matches(b)]
+                    confirmed = next((b for b in matches if b.status == "confirmed"), None)
+                    complete &= confirmed is not None
+                    if confirmed:
+                        result = f"confirmée, {confirmed.room}"
+                    elif matches:
+                        result = f"confirmation à vérifier, {matches[0].room}"
+                    else:
+                        result = outcomes.get((day, slot.label), "réservation à refaire au prochain passage")
+                    lines.append(f"{day} {slot.description()} — {result}")
             for line in lines:
                 log(line)
+            if not args.execute:
+                write_report("Diagnostic — aucune réservation effectuée\n" + "\n".join(lines))
+                return 0
             text = "BU — " + ("couverture complète" if complete else "couverture incomplète") + "\n" + "\n".join(lines)
             write_report(text)
             await notify(http, text)
