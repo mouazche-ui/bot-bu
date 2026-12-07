@@ -63,3 +63,25 @@ class FullReadTests(unittest.IsolatedAsyncioTestCase):
         mailbox.search.return_value = {"m": [m], "more": False}
         mailbox.soap.return_value = {"m": [m]}
         self.assertEqual(await fix.full_messages(mailbox), [])
+
+    async def test_suspension_notice_only_ignores_explicit_old_alias(self):
+        alias = ACCOUNT.email.replace("@", "+ancien@")
+        notices = (
+            (f"L’adresse {alias} est suspendue.", True),
+            (f"L’adresse {ACCOUNT.email} est suspendue à la suite de l’utilisation de {alias}.", False),
+            (f"Votre compte est suspendu à cause de l’utilisation de l’adresse {alias}.", False),
+            ("Votre adresse est suspendue.", False),
+        )
+        for body, ignored in notices:
+            with self.subTest(ignored=ignored, body=body):
+                mailbox = AsyncMock()
+                mailbox.number, mailbox.account, mailbox.read_cache = 1, ACCOUNT, {}
+                notice = message(subject="Email suspendu pour BU Joseph-Fourier", text=body)
+                mailbox.search.return_value = {"m": [notice], "more": False}
+                mailbox.soap.return_value = {"m": [notice]}
+                with patch.object(bot, "log"):
+                    if ignored:
+                        self.assertEqual(await fix.full_messages(mailbox), [])
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, "avis de suspension Affluences"):
+                            await fix.full_messages(mailbox)
