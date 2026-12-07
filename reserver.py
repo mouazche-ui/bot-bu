@@ -90,14 +90,22 @@ def load_reservation_accounts(env=os.environ):
     mouaz = [a for a in load_accounts(env) if a.username.casefold() == mouaz_user]
     if len(mouaz) != 1:
         raise ValueError("Compte de Mouaz introuvable. Vérifier BU_MOUAZ_USER et les comptes UGA existants.")
+    raw_zyad = env.get("BU_ZYAD", "").strip()
+    if not raw_zyad:
+        raise ValueError("BU_ZYAD : secret absent ou vide.")
     try:
-        data = json.loads(env.get("BU_ZYAD", ""))
-        zyad = Account(data["email"].strip().lower(), data["username"].strip(), data["password"])
-        if (not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", zyad.email)
-                or not zyad.username or not isinstance(zyad.password, str) or not zyad.password):
-            raise ValueError
-    except (AttributeError, KeyError, TypeError, ValueError):
-        raise ValueError("Configurer le secret BU_ZYAD avec email, username et password.") from None
+        data = json.loads(raw_zyad)
+    except json.JSONDecodeError as error:
+        raise ValueError(f"BU_ZYAD : JSON invalide (ligne {error.lineno}, colonne {error.colno}).") from None
+    if not isinstance(data, dict):
+        raise ValueError("BU_ZYAD : le secret doit être un objet JSON entre accolades.")
+    for field in ("email", "username", "password"):
+        value = data.get(field)
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"BU_ZYAD : le champ {field} doit être un texte non vide entre guillemets.")
+    zyad = Account(data["email"].strip().lower(), data["username"].strip(), data["password"])
+    if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", zyad.email):
+        raise ValueError("BU_ZYAD : le champ email doit contenir l’adresse UGA complète.")
     if (base_email(zyad.email) == base_email(mouaz[0].email)
             or zyad.username.casefold() == mouaz_user):
         raise ValueError("Les créneaux de Mouaz et Zyad nécessitent deux comptes distincts.")
