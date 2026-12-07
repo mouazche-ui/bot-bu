@@ -85,3 +85,17 @@ class FullReadTests(unittest.IsolatedAsyncioTestCase):
                     else:
                         with self.assertRaisesRegex(RuntimeError, "avis de suspension Affluences"):
                             await fix.full_messages(mailbox)
+
+    def test_suspension_can_be_scoped_by_recipient(self):
+        body = "Votre adresse e-mail a été suspendue pour cet établissement."
+        for tag in ("1", "2", "3"):
+            alias = ACCOUNT.email.replace("@", f"+{tag}@")
+            notice = {"e": [{"t": "t", "a": alias}]}
+            with self.subTest(tag=tag):
+                self.assertTrue(fix.suspension_targets_only_old_aliases(notice, body, ACCOUNT))
+                self.assertFalse(fix.suspension_targets_only_old_aliases(
+                    notice, "Votre compte de réservation est suspendu.", ACCOUNT))
+                self.assertFalse(fix.suspension_targets_only_old_aliases(
+                    notice, f"Votre adresse {ACCOUNT.email} est suspendue.", ACCOUNT))
+                notice["e"].append({"t": "c", "a": ACCOUNT.email})
+                self.assertFalse(fix.suspension_targets_only_old_aliases(notice, body, ACCOUNT))
